@@ -1,3 +1,9 @@
+> [!NOTE]
+> **This is a personal fork.** It is [Thejuampi/tj-rdna4-hip](https://github.com/Thejuampi/tj-rdna4-hip) plus one small patch, and I keep it only for my own setup.
+> Unless you specifically need that patch, please use the original repository. Development happens there and this fork may lag behind it.
+>
+> **The patch (only `src/server.cpp`, on top of upstream v1.1.0):** the engine serves one request at a time, so requests that arrive meanwhile now wait in a queue at the HTTP layer. A queued streaming request gets its SSE headers and a `: queued` comment every 5 seconds, so clients and proxies no longer time out and report HTTP 502 while waiting. The `[HTTP]` log line also shows the queue wait as `wait=`.
+
 # tj-rdna4-hip
 
 Native C++20 + HIP (`gfx1201`) inference engine for **Meta Muse-Glimmer-1.5-30B** with **DFlash-2** speculative decoding on a single **AMD Radeon RX 9070 XT (16 GB VRAM)** under Windows — running alongside the desktop/IDE with zero PCIe spill.
