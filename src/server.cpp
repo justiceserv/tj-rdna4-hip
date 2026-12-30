@@ -107,6 +107,11 @@ bool send_all(SOCKET sock, std::string_view sv) {
   return send_all(sock, sv.data(), sv.size());
 }
 
+// A queued streaming request opens its event stream before the engine is free.
+// Each connection runs on its own thread, so this state belongs to one request.
+thread_local bool g_stream_open = false;
+thread_local double g_queue_wait_ms = 0.0;
+
 bool send_json_response(const HttpWrite& write, int code, const json::Value& body_val) {
   std::string body = json::dumps(body_val);
   std::string hdr = "HTTP/1.1 " + std::to_string(code) + " " + http_status_text(code) +
@@ -123,6 +128,10 @@ bool send_error_json(const HttpWrite& write, int code, std::string_view msg, con
   if (error_code) err.set("code", error_code);
   json::Value root = json::Value::object();
   root.set("error", std::move(err));
+  if (g_stream_open) {
+    // The HTTP status is already committed, so the error has to travel in-band.
+    return write("data: " + json::dumps_compact(root) + "\n\ndata: [DONE]\n\n");
+  }
   return send_json_response(write, code, root);
 }
 
@@ -250,12 +259,15 @@ bool prepare_prompt(const HttpWrite& client, ModelSession& session, const Regist
 }
 
 bool send_sse_headers(const HttpWrite& write) {
+  if (g_stream_open) return true;
   static constexpr std::string_view kHdr =
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/event-stream\r\n"
       "Cache-Control: no-cache\r\n"
       "Connection: close\r\n\r\n";
-  return write(kHdr);
+  if (!write(kHdr)) return false;
+  g_stream_open = true;
+  return true;
 }
 
 bool send_sse_chunk(const HttpWrite& write,
@@ -795,6 +807,12 @@ struct HttpServer::Impl {
   ServerCallbacks cb;
   bool wsa_ok = false;
 
+  // One request runs on the GPU at a time. The rest wait here, where a
+  // streaming client can be kept alive, instead of inside the model lock.
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool gate_busy = false;
+
   std::atomic<bool> running{false};
   std::mutex sock_mu;
   SOCKET listen_sock = INVALID_SOCKET;
@@ -1050,6 +1068,8 @@ void HttpServer::chat_completions(std::string_view body, const HttpWrite& write,
 
 void HttpServer::Impl::handle_chat_completions(std::string_view body, const HttpWrite& client, bool inkling_prefill,
                                                std::function<bool()> disconnected) {
+  g_stream_open = false;
+  g_queue_wait_ms = 0.0;
   if (body.size() > kMaxBodyBytes) {
     send_error_json(client, 413, "Request body exceeds 16 MiB limit");
     return;
@@ -1147,6 +1167,45 @@ void HttpServer::Impl::handle_chat_completions(std::string_view body, const Http
         return !broken;
       };
       events.on_prefill = make_prefill_reporter(client, base, inkling_prefill, broken);
+    }
+
+    // Wait for the engine here. A queued streaming client gets its headers and
+    // a comment line every 5 s. A silent wait makes clients and proxies give up
+    // and report a gateway error.
+    {
+      std::unique_lock<std::mutex> lk(gate_mu);
+      if (gate_busy) {
+        const auto waited_from = std::chrono::steady_clock::now();
+        while (gate_busy) {
+          if (gate_cv.wait_for(lk, std::chrono::seconds(5)) == std::cv_status::timeout && stream) {
+            lk.unlock();
+            bool alive = send_sse_headers(client);
+            if (alive) {
+              headers_sent = true;
+              alive = client(": queued\n\n");
+            }
+            lk.lock();
+            if (!alive) return;
+          }
+        }
+        g_queue_wait_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - waited_from).count();
+      }
+      gate_busy = true;
+    }
+    struct GateGuard {
+      Impl* self;
+      ~GateGuard() {
+        {
+          std::lock_guard<std::mutex> lk(self->gate_mu);
+          self->gate_busy = false;
+        }
+        self->gate_cv.notify_one();
+      }
+    } gate_guard{this};
+    if (g_queue_wait_ms > 1000.0) {
+      std::printf("[QUEUE] waited %.0f ms for the engine\n", g_queue_wait_ms);
+      std::fflush(stdout);
     }
 
     std::string error;
@@ -1519,9 +1578,9 @@ ChatResult generate_chat(ModelSession& session, EncodedPrompt prompt, const json
     accepted += gen.spec_accepted;
     retries += gen.escapes;
     const bool stopped = !gen.out_ids.empty() && is_stop_token(gen.out_ids.back());
-    std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d pre=%.0fms dec=%.0fms%s\n",
+    std::printf("[HTTP] round=%d rec=%s tok=%zu cached=%d escapes=%d wait=%.0fms pre=%.0fms dec=%.0fms%s\n",
                 round, recipient.c_str(), gen.out_ids.size(), gen.cached_tokens, gen.escapes,
-                gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "");
+                g_queue_wait_ms, gen.prefill_ms, gen.decode_ms, message.hit_budget ? " self_budget" : "");
     std::fflush(stdout);
 
     if (structured && recipient == "user" && (!body.empty() || message.hit_stop || gen.aborted_cycle)) {
